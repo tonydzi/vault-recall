@@ -377,6 +377,12 @@ def serve(vault, host, port, index_dir=None, warm=True, backend=None):
 
 # ---------------------------------------------------------------- MCP (stdio, JSON-RPC 2.0, no SDK needed)
 
+def _use_utf8(stream):
+    reconfigure = getattr(stream, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(encoding="utf-8")
+
+
 MCP_TOOL = {
     "name": "recall",
     "description": "Search the user's personal markdown knowledge base (notes, decisions, people, past "
@@ -392,6 +398,8 @@ MCP_TOOL = {
 
 def mcp_loop(vault, index_dir=None, url=None, backend=None):
     """Minimal MCP stdio server. With url= it proxies to a running HTTP server (models stay warm there)."""
+    _use_utf8(sys.stdin)
+    _use_utf8(sys.stdout)
     index = None if url else Index(vault, index_dir, backend)
 
     def do_recall(args):
@@ -480,6 +488,8 @@ def main(argv=None):
     elif a.cmd == "serve":
         serve(a.vault, a.host, a.port, a.index_dir, backend=a.backend)
     elif a.cmd == "ask":
+        if not sys.stdout.isatty():
+            _use_utf8(sys.stdout)
         hits = Index(a.vault, a.index_dir, a.backend).search(a.query, n=a.n)
         if a.json:
             print(json.dumps(hits, ensure_ascii=False, indent=1))
