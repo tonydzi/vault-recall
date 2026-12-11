@@ -158,8 +158,19 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
     idx.mkdir(parents=True, exist_ok=True)
     old_meta, old_vecs = [], None
     if (idx / "meta.json").exists() and (idx / "vectors.npy").exists():
-        old_meta = json.loads((idx / "meta.json").read_text(encoding="utf-8"))["chunks"]
-        old_vecs = np.load(idx / "vectors.npy")
+        old = json.loads((idx / "meta.json").read_text(encoding="utf-8"))
+        stored_model = old.get("model")
+        if stored_model != EMBED_MODEL:
+            # A vector from another model cannot be mixed with a new one: the scores
+            # stop being comparable, and a different dimension makes the query crash.
+            # So drop the old index and embed every note again.
+            why = ("has no recorded model" if not stored_model
+                   else f"was built with {stored_model!r}")
+            print(f"vault-recall: index {why}, now embedding with {EMBED_MODEL!r}; "
+                  f"re-embedding every note", file=sys.stderr)
+        else:
+            old_meta = old["chunks"]
+            old_vecs = np.load(idx / "vectors.npy")
     old_by_note = {}
     for i, c in enumerate(old_meta):
         old_by_note.setdefault(c["path"], []).append(i)
@@ -242,6 +253,19 @@ class Index:
         with self._lock:
             if sig != self._sig:
                 m = json.loads(mpath.read_text(encoding="utf-8"))
+                stored_model = m.get("model")
+                if stored_model != EMBED_MODEL:
+                    # Raise before touching self.meta/self.vecs/self._sig: the next
+                    # call must fail the same way instead of serving a half-loaded index.
+                    if not stored_model:
+                        raise RuntimeError(
+                            f"index {self.dir} has no recorded embedding model and "
+                            f"VAULT_RECALL_EMBED is {EMBED_MODEL!r}; re-run: "
+                            f"python vault_recall.py index {self.vault}")
+                    raise RuntimeError(
+                        f"index {self.dir} was built with embedding model {stored_model!r}, "
+                        f"but VAULT_RECALL_EMBED is {EMBED_MODEL!r}; a model change needs a "
+                        f"full re-index, run: python vault_recall.py index {self.vault}")
                 self.meta, self.indexed_at = m["chunks"], m.get("indexed_at")
                 self.vecs = np.load(self.dir / "vectors.npy")
                 self._sig = sig

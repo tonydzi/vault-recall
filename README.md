@@ -96,12 +96,17 @@ the new index on its next request. Run it on a timer (cron / launchd / Task Sche
 | `VAULT_RECALL_PORT` | `8770` |
 | `VAULT_RECALL_TOKEN` | unset (no auth, loopback only) |
 
-Changing the embed model requires a full re-index (delete the index folder).
+Changing the embed model is detected: `index` re-embeds every note instead of reusing
+vectors from the old model, and one line on stderr says so. A running server refuses to
+serve an index built by another model and asks for `index` again, rather than mixing the
+two. An index whose `meta.json` has no `model` key is treated as unknown, so it is also
+re-embedded once and refused until then.
 
 ## Tests
 
 ```bash
 python test_vault_recall.py     # 22 end-to-end checks on a throwaway vault, exit code = failures
+python3 test_embed_model_switch.py  # embed-model change guard, stub embedder, no download
 ```
 
 ## License
