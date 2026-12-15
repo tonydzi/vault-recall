@@ -38,6 +38,21 @@ def _need(module, pip_line):
         raise ImportError(f"backend needs `{pip_line}` ({e})") from None
 
 
+def refresh_backend(engine):
+    """Let a handle pick up a mirror another process filled after the handle opened.
+
+    A backend that opened before its table existed holds no table, and its search answers
+    nothing until it rebinds; every other backend needs no rebind and answers True.
+    """
+    rebind = getattr(engine, "refresh", None)
+    if rebind is None:
+        return True
+    try:
+        return bool(rebind())
+    except Exception:  # noqa: BLE001 - a handle that cannot rebind is replaced
+        return False
+
+
 class NumpyBackend:
     """The built-in store: exact cosine over the whole matrix. Baseline for every other backend."""
     name = "numpy"
@@ -138,6 +153,11 @@ class LanceDBBackend:
             q = q.where(f"type IN ({vals})", prefilter=True)
         rows = q.limit(top).to_list()
         return [(int(r["id"]), 1.0 - float(r["_distance"])) for r in rows]
+
+    def refresh(self):
+        """Bind the current table: another process may have created, dropped or replaced it."""
+        self.tbl = self.db.open_table("chunks") if "chunks" in self.db.table_names() else None
+        return self.tbl is not None
 
     def count(self):
         return self.tbl.count_rows() if self.tbl is not None else 0

@@ -31,6 +31,7 @@ and a running server reloads the new index on the next request.
 License: MIT. Author: Anton Dziatkovskii (github.com/tonydzi).
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -38,6 +39,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -210,10 +212,14 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
 
     # atomic write: tmp then replace, so a serving process never reads a half-written index
     stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    # A second-resolution timestamp cannot tell two builds in the same second apart, and a
+    # mirror stamped with one of them would look fresh to the other. `build_id` is unique.
+    build_id = uuid.uuid4().hex
     tmp_v, tmp_m = idx / "vectors.tmp.npy", idx / "meta.tmp.json"
     np.save(tmp_v, vecs)
     tmp_m.write_text(json.dumps({"version": __version__, "model": EMBED_MODEL, "indexed_at": stamp,
-                                 "vault": str(vault), "chunks": meta}, ensure_ascii=False), encoding="utf-8")
+                                 "build_id": build_id, "vault": str(vault), "chunks": meta},
+                                ensure_ascii=False), encoding="utf-8")
     os.replace(tmp_v, idx / "vectors.npy")
     os.replace(tmp_m, idx / "meta.json")
     stats = {"notes_reused": reused, "notes_embedded": changed, "chunks": len(meta), "index": str(idx)}
@@ -222,13 +228,99 @@ def build_index(vault, index_dir=None, quiet=False, backend=None):
         from vault_recall_backends import open_backend
         t0 = time.time()
         be = open_backend(bname, idx, dim)
-        be.replace_all(meta, vecs)
+        # A serving reader can refill the same mirror from a query at any moment, and a
+        # backend that truncates then copies is not safe against a second filler. Take the
+        # same per-backend lock the query path takes, so a build and a refill cannot
+        # interleave and the stamp always describes what the mirror holds. The engine's
+        # own name is used, not the raw setting: `open_backend` lower-cases it, so an
+        # upper-case setting would take a different lock and stamp from the query path.
+        with mirror_refill_lock(idx, be.name):
+            be.replace_all(meta, vecs)
+            write_mirror_stamp(idx, be.name, stamp, len(meta), build_id)
         stats.update({"backend": be.name, "backend_chunks": be.count(),
                       "backend_mirror_s": round(time.time() - t0, 2)})
         be.close()
     if not quiet:
         print(json.dumps(stats), file=sys.stderr)
     return stats
+
+
+def mirror_stamp_path(index_dir, name):
+    """Sidecar recording which index build a backend mirror was filled from."""
+    return Path(index_dir) / f"mirror-{name}.json"
+
+
+def write_mirror_stamp(index_dir, name, indexed_at, chunks, build_id=None):
+    """Remember the build and chunk count the mirror holds."""
+    path = mirror_stamp_path(index_dir, name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"indexed_at": indexed_at, "chunks": chunks, "build_id": build_id}),
+                    encoding="utf-8")
+
+
+def mirror_is_fresh(index_dir, name, indexed_at, build_id=None):
+    """True when the mirror was filled from the index build that `build_id` (or `indexed_at`) names."""
+    try:
+        stamp = json.loads(mirror_stamp_path(index_dir, name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if build_id:
+        return stamp.get("build_id") == build_id
+    return stamp.get("indexed_at") == indexed_at
+
+
+def on_disk_build(index_dir):
+    """(build_id, indexed_at) of the index on disk now, or (None, None) when unreadable."""
+    try:
+        m = json.loads((Path(index_dir) / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    return m.get("build_id"), m.get("indexed_at")
+
+
+def mirror_build(index_dir, name):
+    """The build a mirror's sidecar names, or None when there is no readable sidecar.
+
+    Read before and after a query, it tells whether another process refilled the
+    shared mirror while this one was searching: the ids that came back would then
+    belong to another chunk list.
+    """
+    try:
+        stamp = json.loads(mirror_stamp_path(index_dir, name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(stamp, dict):
+        return None
+    return stamp.get("build_id") or stamp.get("indexed_at")
+
+
+@contextlib.contextmanager
+def mirror_refill_lock(index_dir, name):
+    """Exclusive refill lock across processes, so two readers cannot interleave a fill and a stamp.
+
+    Best effort: a filesystem without `fcntl` (Windows) still refills, it just cannot
+    exclude a second process; the build check below is what prevents a rollback.
+    """
+    path = Path(index_dir) / f"mirror-{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(path, "a+b")
+    locked = False
+    try:
+        try:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        except (ImportError, OSError):
+            pass
+        yield
+    finally:
+        if locked:
+            try:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except (ImportError, OSError):
+                pass
+        fh.close()
 
 
 class Index:
@@ -241,44 +333,113 @@ class Index:
         self._backend = None
         self._sig = None
         self._lock = threading.Lock()
-        self.meta, self.vecs, self.indexed_at = [], None, None
+        self.meta, self.vecs, self.indexed_at, self.build_id = [], None, None, None
 
     def _maybe_reload(self):
+        mpath = self.dir / "meta.json"
+        if not mpath.exists():
+            raise FileNotFoundError(f"no index at {self.dir}; run: python vault_recall.py index <vault>")
+        with self._lock:
+            self._reload_locked()
+
+    def _reload_locked(self):
+        """Load `meta.json` when it changed; the caller holds `self._lock`. True when it reloaded."""
         import numpy as np
         mpath = self.dir / "meta.json"
         if not mpath.exists():
             raise FileNotFoundError(f"no index at {self.dir}; run: python vault_recall.py index <vault>")
         st = mpath.stat()
         sig = (st.st_mtime_ns, st.st_size)
-        with self._lock:
-            if sig != self._sig:
-                m = json.loads(mpath.read_text(encoding="utf-8"))
-                stored_model = m.get("model")
-                if stored_model != EMBED_MODEL:
-                    # Raise before touching self.meta/self.vecs/self._sig: the next
-                    # call must fail the same way instead of serving a half-loaded index.
-                    if not stored_model:
-                        raise RuntimeError(
-                            f"index {self.dir} has no recorded embedding model and "
-                            f"VAULT_RECALL_EMBED is {EMBED_MODEL!r}; re-run: "
-                            f"python vault_recall.py index {self.vault}")
-                    raise RuntimeError(
-                        f"index {self.dir} was built with embedding model {stored_model!r}, "
-                        f"but VAULT_RECALL_EMBED is {EMBED_MODEL!r}; a model change needs a "
-                        f"full re-index, run: python vault_recall.py index {self.vault}")
-                self.meta, self.indexed_at = m["chunks"], m.get("indexed_at")
-                self.vecs = np.load(self.dir / "vectors.npy")
-                self._sig = sig
+        if sig == self._sig:
+            return False
+        m = json.loads(mpath.read_text(encoding="utf-8"))
+        stored_model = m.get("model")
+        if stored_model != EMBED_MODEL:
+            # Raise before touching self.meta/self.vecs/self._sig: the next
+            # call must fail the same way instead of serving a half-loaded index.
+            if not stored_model:
+                raise RuntimeError(
+                    f"index {self.dir} has no recorded embedding model and "
+                    f"VAULT_RECALL_EMBED is {EMBED_MODEL!r}; re-run: "
+                    f"python vault_recall.py index {self.vault}")
+            raise RuntimeError(
+                f"index {self.dir} was built with embedding model {stored_model!r}, "
+                f"but VAULT_RECALL_EMBED is {EMBED_MODEL!r}; a model change needs a "
+                f"full re-index, run: python vault_recall.py index {self.vault}")
+        self.meta, self.indexed_at = m["chunks"], m.get("indexed_at")
+        self.build_id = m.get("build_id")
+        self.vecs = np.load(self.dir / "vectors.npy")
+        self._sig = sig
+        # A cached handle holds the previous build's ids, so it cannot outlive the
+        # reload; the next search reopens it and rechecks the mirror.
+        if self._backend is not None:
+            stale, self._backend = self._backend, None
+            try:
+                stale.close()
+            except Exception:  # noqa: BLE001 - a stale handle must not block the reload
+                pass
+        return True
 
     def _engine(self):
         """Backend mirror, opened lazily; numpy means the in-process matrix and needs nothing."""
         if self.backend_name == "numpy":
             return None
-        if self._backend is None:
-            from vault_recall_backends import open_backend
+        for _ in range(2):
+            if self._backend is not None:
+                return self._backend
+            from vault_recall_backends import open_backend, refresh_backend
             dim = self.vecs.shape[1] if self.vecs is not None and len(self.vecs.shape) == 2 else 768
-            self._backend = open_backend(self.backend_name, self.dir, dim)
-        return self._backend
+            engine = open_backend(self.backend_name, self.dir, dim)
+            try:
+                fresh = self._ensure_mirror_fresh(engine)
+            except BaseException:
+                # A failed or partial refill must not leave a handle that later calls trust.
+                try:
+                    engine.close()
+                except Exception:  # noqa: BLE001 - keep the refill error
+                    pass
+                raise
+            if fresh and refresh_backend(engine):
+                self._backend = engine
+                return self._backend
+            # The index moved on while this reader was on an older build, so the refill was
+            # refused; reload and open the build that is on disk now instead.
+            try:
+                engine.close()
+            except Exception:  # noqa: BLE001 - a refused refill is not a reason to fail
+                pass
+            self._reload_locked()
+        return None
+
+    def _ensure_mirror_fresh(self, engine):
+        """Refill a mirror that another `index` run left behind.
+
+        `index` without `--backend` rewrites the numpy index and no mirror, so
+        the mirror's ids point into a different chunk list: recall returns the
+        wrong notes, or IndexError, or nothing at all. The sidecar written with
+        each mirror names the `indexed_at` it was built from; anything else is
+        refilled from the index just loaded.
+        """
+        if mirror_is_fresh(self.dir, self.backend_name, self.indexed_at, self.build_id):
+            return True
+        with mirror_refill_lock(self.dir, self.backend_name):
+            # A reader that loaded build A can reach this point while build B is on disk and
+            # another reader already filled the mirror from B. Publishing A here would roll
+            # the shared mirror back, so compare with the disk under the lock and refuse.
+            disk_id, disk_stamp = on_disk_build(self.dir)
+            if disk_id is not None:
+                moved_on = disk_id != self.build_id
+            elif disk_stamp is not None:
+                moved_on = disk_stamp != self.indexed_at
+            else:
+                moved_on = False               # no meta.json to compare against
+            if moved_on:
+                return False
+            if mirror_is_fresh(self.dir, self.backend_name, self.indexed_at, self.build_id):
+                return True                    # another process filled it while this one waited
+            engine.replace_all(self.meta, self.vecs)
+            write_mirror_stamp(self.dir, self.backend_name, self.indexed_at, len(self.meta), self.build_id)
+            return True
 
     def stats(self):
         self._maybe_reload()
@@ -290,16 +451,31 @@ class Index:
         self._maybe_reload()
         if not len(self.meta):
             return []
-        meta, vecs = self.meta, self.vecs
         q = embed([query], "query")[0]
         # Local stores own file handles/table snapshots. Release each query's reader
         # before a later rebuild, rather than caching a stale table or directory lock.
         with self._lock:
-            eng = self._engine()
-            if eng is not None:                          # best (chunk_index, score) first
+            cands = None
+            for _attempt in (0, 1):
+                # A rebuild can land while this query embeds (another request reloads the index,
+                # or `index` runs). The ids the engine returns belong to the snapshot and to the
+                # mirror opened for it, so take both after that reload, under the lock.
+                self._reload_locked()
+                if not len(self.meta):
+                    return []
+                eng = self._engine()
+                # _engine reloads again when it refuses a refill, so the snapshot and the
+                # empty check come after it: an id from the newer mirror must not be
+                # dereferenced through the older chunk list.
+                if not len(self.meta):
+                    return []
+                meta, vecs = self.meta, self.vecs
+                if eng is None:
+                    break
+                generation = mirror_build(self.dir, self.backend_name)
                 search_failed = False
                 try:
-                    cands = eng.search(q, DENSE_TOP * 4, scope)
+                    cands = eng.search(q, DENSE_TOP * 4, scope)   # best (chunk_index, score) first
                 except BaseException:
                     search_failed = True
                     raise
@@ -311,6 +487,15 @@ class Index:
                         except Exception:
                             if not search_failed:
                                 raise
+                if mirror_build(self.dir, self.backend_name) == generation:
+                    break
+                # Another process refilled the shared mirror while this query ran, so the ids
+                # that came back belong to its chunk list, not to `meta`. Drop them and query
+                # the build that is on disk now.
+                cands = None
+                self._reload_locked()
+            if cands is None and eng is not None:
+                return []
         if eng is None:
             sims = vecs @ q
             if scope:

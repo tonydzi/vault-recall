@@ -77,6 +77,9 @@ the new index on its next request. Run it on a timer (cron / launchd / Task Sche
 */30 * * * * python /path/to/vault_recall.py index ~/MyVault 2>>~/vault-recall.log
 ```
 
+A backend mirror (`--backend sqlite-vec` and friends) is refilled by the next query that finds it stale, so the
+cron line above needs no `--backend`. An `index` run that names one refills it at once.
+
 ## Security model
 
 - Binds `127.0.0.1` only. Binding any other address is refused unless `VAULT_RECALL_TOKEN` is set, and then
